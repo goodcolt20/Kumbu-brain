@@ -20,6 +20,7 @@ import pyarrow as pa
 import uuid
 import logging
 from pathlib import Path
+import numpy as np
 
 # --- Configuration ---
 OLLAMA_URL        = "http://localhost:11434"
@@ -75,6 +76,10 @@ class RetrieveRequest(BaseModel):
 
 class RetractRequest(BaseModel):
     statement: str
+
+class SearchRequest(BaseModel):
+    query: str
+    limit: int = 10
 
 
 # --- Endpoints ---
@@ -156,3 +161,72 @@ async def retract(req: RetractRequest):
 def health():
     table = get_table()
     return {"status": "ok", "table": TABLE_NAME, "count": table.count_rows()}
+
+
+@app.get("/facts")
+def facts(limit: int = 50):
+    table = get_table()
+    dataset = table.to_lance().to_table(columns=["id", "statement"])
+    if limit < dataset.num_rows:
+        dataset = dataset.slice(0, limit)
+    rows = dataset.to_pydict()
+    return {
+        "facts": [
+            {"id": i, "statement": s}
+            for i, s in zip(rows["id"], rows["statement"])
+        ]
+    }
+
+
+@app.post("/search")
+async def search(req: SearchRequest):
+    vector = await embed(req.query)
+    table = get_table()
+    results = table.search(vector).limit(req.limit).to_list()
+    items = [
+        {
+            "id": r["id"],
+            "statement": r["statement"],
+            "score": round(1 / (1 + r["_distance"]), 4),
+        }
+        for r in results
+    ]
+    return {"results": items}
+
+
+@app.get("/facts/projected")
+def facts_projected():
+    table = get_table()
+    dataset = table.to_lance().to_table(columns=["id", "vector", "statement"])
+    data = dataset.to_pydict()
+
+    if not data["id"]:
+        return {"points": []}
+
+    vectors = np.array(data["vector"], dtype=np.float32)  # (n, 768)
+
+    if len(vectors) < 2:
+        coords = np.zeros((len(vectors), 2))
+    else:
+        mean = vectors.mean(axis=0)
+        centered = vectors - mean
+        _, _, Vt = np.linalg.svd(centered, full_matrices=False)
+        coords = centered @ Vt[:2].T  # (n, 2)
+
+    # Normalize each axis to [-1, 1]
+    for i in range(2):
+        col = coords[:, i]
+        max_abs = float(np.abs(col).max())
+        if max_abs > 0:
+            coords[:, i] = col / max_abs
+
+    points = [
+        {
+            "id": data["id"][j],
+            "statement": data["statement"][j],
+            "x": float(coords[j, 0]),
+            "y": float(coords[j, 1]),
+        }
+        for j in range(len(data["id"]))
+    ]
+    return {"points": points}
